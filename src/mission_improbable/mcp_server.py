@@ -7,6 +7,7 @@ import sys
 from typing import Any
 
 from . import __version__
+from .backends import BackendUnavailableError, export_pddl, ortools_available, solve_with_cp_sat
 from .engine import (
     MissionSpec,
     build_demo_mission,
@@ -73,6 +74,21 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Export canonical JSON-LD mission execution dossier.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "mission_export_pddl",
+        "description": "Export PDDL 2.1 domain and problem files for the demo mission DAG.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "mission_solve_cpsat",
+        "description": "Solve the demo RCPSP instance with OR-Tools CP-SAT (optional solvers extra).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "time_limit_seconds": {"type": "number", "default": 30.0},
+            },
+        },
+    },
 ]
 
 
@@ -121,6 +137,42 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "mission_export":
         res = run_and_repair_mission(spec, dry_run=True, inject_failures={"primary_api_ds": "checksum_mismatch"})
         return execution_to_jsonld(res)
+    if name == "mission_export_pddl":
+        exp = export_pddl(spec)
+        return {
+            "domain_name": exp.domain_name,
+            "problem_name": exp.problem_name,
+            "domain": exp.domain,
+            "problem": exp.problem,
+        }
+    if name == "mission_solve_cpsat":
+        if not ortools_available():
+            ssgs = schedule_mission(spec)
+            return {
+                "available": False,
+                "status": "UNAVAILABLE",
+                "hint": "Install the optional solvers extra: pip install \"mission-improbable[solvers]\"",
+                "ssgs_makespan": ssgs.makespan,
+            }
+        try:
+            sched = solve_with_cp_sat(
+                spec, time_limit_seconds=float(args.get("time_limit_seconds", 30.0))
+            )
+        except BackendUnavailableError as exc:
+            return {"available": False, "status": "UNAVAILABLE", "hint": str(exc)}
+        return {
+            "available": True,
+            "status": "SOLVED",
+            "makespan": sched.makespan,
+            "total_cost": sched.total_cost,
+            "feasible": sched.feasible,
+            "violations": sched.violations,
+            "critical_path": sched.critical_path,
+            "steps": {
+                sid: {"start_t": s.start_t, "end_t": s.end_t}
+                for sid, s in sched.steps.items()
+            },
+        }
     raise ValueError(f"Unknown tool: {name}")
 
 

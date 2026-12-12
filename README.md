@@ -139,7 +139,30 @@ A mission is defined by `initial_facts`, `ResourceSpec` capacities (`renewable` 
 - `--approve <path>`: Path to digest-bound `ActionIntent` JSON
 
 ### Subcommands
-`doctor`, `demo`, `inspect`, `check`, `plan`, `simulate`, `approve`, `run`, `repair`, `explain`, `verify`, `export`, `mcp`, `install-host {claude,antigravity,codex}`
+`doctor`, `demo`, `inspect`, `check`, `plan`, `simulate`, `approve`, `run`, `repair`, `explain`, `verify`, `export`, `export-pddl`, `mcp`, `install-host {claude,antigravity,codex}`
+
+## Optional backends: PDDL 2.1 export and OR-Tools CP-SAT
+
+The PDDL exporter (`mission_improbable.backends`, standard library only) compiles a `MissionSpec` DAG, its resource envelopes, joint hyperedges, and temporal `ActionSchema`s into PDDL 2.1 domain/problem files. Each active step becomes a `:durative-action` with renewable/consumable fluent guards; the problem goal is the union of acceptance facts and the metric is `minimize (total-time)`.
+
+```bash
+# Print both files, or write them to contained workspace paths
+mission export-pddl
+mission export-pddl --domain-out domain.pddl --problem-out problem.pddl
+# Export a repaired OR-branch selection instead of the primary steps
+mission export-pddl --override dataset_source=mirror_local_ds
+```
+
+Large RCPSP instances can be solved exactly with OR-Tools CP-SAT when the optional `solvers` extra is installed. Without it, core commands keep working on the built-in SSGS heuristic.
+
+```bash
+pip install "mission-improbable[solvers]"
+mission plan --solver cpsat --time-limit 60   # exact CP-SAT (errors if OR-Tools is missing)
+mission plan --solver auto                    # CP-SAT for instances with 50+ steps when installed, else SSGS
+mission doctor                                # reports OR-Tools availability
+```
+
+The same adapters are exposed in Python (`export_pddl`, `solve_with_cp_sat`, `schedule_with_optional_backend`) and as MCP tools (`mission_export_pddl`, `mission_solve_cpsat`).
 
 ## Testing
 

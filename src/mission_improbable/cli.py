@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .backends import available_backends, export_pddl, schedule_with_optional_backend
 from .engine import (
     MissionError,
     MissionSpec,
@@ -16,7 +17,6 @@ from .engine import (
     compile_mission,
     explain_execution,
     run_and_repair_mission,
-    schedule_mission,
     simulate_monte_carlo,
 )
 from .mcp_server import serve_stdio
@@ -51,12 +51,18 @@ def _emit(text: str, output_path: str | None, policy: WorkspacePolicy, quiet: bo
 
 
 def _cmd_doctor(args: argparse.Namespace, policy: WorkspacePolicy) -> int:
+    backends = available_backends()
+    cpsat_state = (
+        "available (solvers extra)" if backends["cpsat"] else "not installed (optional solvers extra)"
+    )
     info = {
         "status": "nominal",
         "version": __version__,
         "python": sys.version.split()[0],
         "workspace_root": str(policy.root_dir),
         "read_only_default": policy.read_only,
+        "ortools_cpsat": cpsat_state,
+        "backends": backends,
         "message": "Pigeon headset calibrated. Checklists untangled. Ready to survive reality.",
     }
     if args.format == "json":
@@ -67,6 +73,7 @@ def _cmd_doctor(args: argparse.Namespace, policy: WorkspacePolicy) -> int:
             f"  Python:         {info['python']}",
             f"  Workspace Root: {info['workspace_root']}",
             f"  Read-Only Gate: {'ON (safe default)' if policy.read_only else 'OFF'}",
+            f"  OR-Tools CP-SAT: {cpsat_state}",
             f"  Status:         {info['message']}",
         ]
         _emit("\n".join(lines), args.output, policy, args.quiet)
@@ -130,9 +137,13 @@ def _cmd_check(args: argparse.Namespace, policy: WorkspacePolicy) -> int:
 
 def _cmd_plan(args: argparse.Namespace, policy: WorkspacePolicy) -> int:
     spec = _load_spec(args.config, policy, args.seed)
-    sched = schedule_mission(spec)
+    solver = getattr(args, "solver", "auto") or "auto"
+    sched = schedule_with_optional_backend(
+        spec, backend=solver, time_limit_seconds=getattr(args, "time_limit", 30.0)
+    )
     if args.format == "json":
         payload = {
+            "solver": solver,
             "makespan": sched.makespan,
             "total_cost": sched.total_cost,
             "critical_path": sched.critical_path,
@@ -152,6 +163,7 @@ def _cmd_plan(args: argparse.Namespace, policy: WorkspacePolicy) -> int:
     else:
         lines = [
             f"Plan B Factory // CPM & RCPSP Schedule ({spec.mission_id})",
+            f"  Solver:        {solver}",
             f"  Makespan:      {sched.makespan}m (deadline: {spec.deadline}m)",
             f"  Total Cost:    {sched.total_cost} (budget: {spec.budget})",
             f"  Critical Path: {' -> '.join(sched.critical_path)}",
@@ -298,6 +310,55 @@ def _cmd_export(args: argparse.Namespace, policy: WorkspacePolicy) -> int:
     return 0
 
 
+def _parse_overrides(items: list[str] | None) -> dict[str, str]:
+    overrides: dict[str, str] = {}
+    for item in items or []:
+        group, sep, step_id = item.partition("=")
+        if not sep or not group or not step_id:
+            raise MissionError(f"Invalid --override '{item}'; expected GROUP=STEP_ID.")
+        overrides[group] = step_id
+    return overrides
+
+
+def _cmd_export_pddl(args: argparse.Namespace, policy: WorkspacePolicy) -> int:
+    spec = _load_spec(args.config, policy, args.seed)
+    overrides = _parse_overrides(getattr(args, "override", None))
+    export = export_pddl(spec, overrides=overrides)
+    domain_out = getattr(args, "domain_out", None) or args.output
+    problem_out = getattr(args, "problem_out", None)
+    if domain_out is None and problem_out is None:
+        if args.format == "json":
+            payload = {
+                "domain_name": export.domain_name,
+                "problem_name": export.problem_name,
+                "domain": export.domain,
+                "problem": export.problem,
+            }
+            _emit(json.dumps(payload, indent=2), args.output, policy, args.quiet)
+        else:
+            text = (
+                f";;; domain: {export.domain_name}\n{export.domain}"
+                f";;; problem: {export.problem_name}\n{export.problem}"
+            )
+            _emit(text, args.output, policy, args.quiet)
+        return 0
+    domain_resolved = policy.resolve_contained(domain_out or "mission-domain.pddl")
+    if problem_out:
+        problem_resolved = policy.resolve_contained(problem_out)
+    else:
+        problem_resolved = domain_resolved.with_name(
+            f"{domain_resolved.stem}-problem{domain_resolved.suffix or '.pddl'}"
+        )
+    domain_resolved.parent.mkdir(parents=True, exist_ok=True)
+    problem_resolved.parent.mkdir(parents=True, exist_ok=True)
+    domain_resolved.write_text(export.domain, encoding="utf-8")
+    problem_resolved.write_text(export.problem, encoding="utf-8")
+    if not args.quiet:
+        print(f"Wrote PDDL domain to {domain_resolved}")
+        print(f"Wrote PDDL problem to {problem_resolved}")
+    return 0
+
+
 def _cmd_install_host(args: argparse.Namespace, policy: WorkspacePolicy) -> int:
     host = args.host
     snippet = {
@@ -342,6 +403,8 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--trials", type=int, default=argparse.SUPPRESS, help="Monte Carlo trial count (default: 200).")
     common.add_argument("--inject-failure", default=argparse.SUPPRESS, help="Inject failure as STEP_ID:REASON (e.g. primary_api_ds:checksum_mismatch).")
     common.add_argument("--approve", default=argparse.SUPPRESS, help="Path to digest-bound ActionIntent JSON for live execution.")
+    common.add_argument("--solver", choices=["auto", "ssgs", "cpsat"], default=argparse.SUPPRESS, help="Scheduling backend for plan: auto, ssgs (built-in heuristic), or cpsat (OR-Tools, optional).")
+    common.add_argument("--time-limit", type=float, default=argparse.SUPPRESS, help="CP-SAT time limit in seconds (default: 30).")
 
     parser = argparse.ArgumentParser(
         prog="mission",
@@ -365,6 +428,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--trials", type=int, default=200, help="Monte Carlo trial count (default: 200).")
     parser.add_argument("--inject-failure", default=None, help="Inject failure as STEP_ID:REASON (e.g. primary_api_ds:checksum_mismatch).")
     parser.add_argument("--approve", default=None, help="Path to digest-bound ActionIntent JSON for live execution.")
+    parser.add_argument("--solver", choices=["auto", "ssgs", "cpsat"], default="auto", help="Scheduling backend for plan: auto, ssgs (built-in heuristic), or cpsat (OR-Tools, optional).")
+    parser.add_argument("--time-limit", type=float, default=30.0, help="CP-SAT time limit in seconds (default: 30).")
 
     sub = parser.add_subparsers(dest="command", required=True)
     for name, help_txt in [
@@ -380,9 +445,14 @@ def build_parser() -> argparse.ArgumentParser:
         ("explain", "Explain critical path and local subgraph repair decisions."),
         ("verify", "Verify SQLite hash-chained event log integrity."),
         ("export", "Export mission dossier (defaults to JSON-LD)."),
+        ("export-pddl", "Export PDDL 2.1 domain/problem files for the mission DAG."),
         ("mcp", "Start stdio JSON-RPC 2.0 MCP server."),
     ]:
-        sub.add_parser(name, parents=[common], help=help_txt)
+        p = sub.add_parser(name, parents=[common], help=help_txt)
+        if name == "export-pddl":
+            p.add_argument("--domain-out", default=None, help="Write PDDL domain to this contained workspace path.")
+            p.add_argument("--problem-out", default=None, help="Write PDDL problem to this contained workspace path.")
+            p.add_argument("--override", action="append", default=[], metavar="GROUP=STEP_ID", help="Select an OR-branch step (repeatable), e.g. dataset_source=mirror_local_ds.")
     ih = sub.add_parser("install-host", parents=[common], help="Print host integration config for claude, antigravity, or codex.")
     ih.add_argument("host", choices=["claude", "antigravity", "codex"])
     return parser
@@ -415,6 +485,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_verify(args, policy)
         if cmd == "export":
             return _cmd_export(args, policy)
+        if cmd == "export-pddl":
+            return _cmd_export_pddl(args, policy)
         if cmd == "mcp":
             return serve_stdio()
         if cmd == "install-host":
